@@ -33,6 +33,7 @@ import { notifySequencesChanged } from "@/services/photo-sequences";
 import { registry } from "@/services/registry";
 import { refreshSequenceSuggestions } from "@/services/sequence-suggestions";
 import {
+  deleteSetting,
   getAllSettings,
   getSetting,
   setSetting,
@@ -656,44 +657,38 @@ export const checkMirrorHealth = os.handler(async () => {
   return { results };
 });
 
-const VIRTUAL_GPU_RE =
-  /virtual|mumu|oray|remote\s*display|basic\s*display|hyper-?v|vmware|virtualbox|citrix|parsec|indirect\s*display/i;
-
 export const getGpuSettings = os.handler(async () => {
+  const {
+    getCachedDetection,
+    isMultiGpuEnabled,
+    getSelectedDeviceIds,
+    reconcileDeviceSelection,
+    resolveWorkerDevices,
+  } = await import("@/services/gpu-detector");
+  /*
+   * 2026-11-29（会话#15）：先把"按 Win32 顺序存下的旧选卡序号"作废。
+   * 不作废的话，界面会继续显示"已选 RTX 4070"，而该序号在 DirectML 里指向另一张卡（RX 6400）。
+   */
+  reconcileDeviceSelection();
   const enabled = getSetting("gpu.enabled") === "true";
   const promptShown = getSetting("gpu.promptShown") === "true";
   // 自用新增：手选显卡（"auto" 或适配器序号）
   const deviceId = getSetting("gpu.deviceId") ?? "auto";
+  /** 和序号一起存的名字（DirectML 序号是 DXGI 枚举顺序，名字对不上说明卡换位置了） */
+  const deviceName = getSetting("gpu.deviceName");
   // 自用新增：以图搜图特征来源（thumbnail = 快 / original = 保真）
   const { getSearchImageSource } = await import(
     "@/services/ai/search-image-source"
   );
   const searchImageSource = getSearchImageSource();
   // 自用新增：多卡模式（一张卡一个 worker）与勾选的适配器序号
-  const { isMultiGpuEnabled, getSelectedDeviceIds, resolveWorkerDevices } =
-    await import("@/services/gpu-detector");
   const multiGpuEnabled = isMultiGpuEnabled();
   const deviceIds = getSelectedDeviceIds();
-  let detected: Record<string, unknown> | null = null;
-  const raw = getSetting("gpu.detected");
-  if (raw) {
-    try {
-      detected = JSON.parse(raw);
-      // Reject stale cache that captured a virtual display adapter
-      // (e.g. OrayIddDriver, MuMu, Hyper-V) instead of the real GPU.
-      if (
-        detected &&
-        typeof detected.gpuName === "string" &&
-        VIRTUAL_GPU_RE.test(detected.gpuName)
-      ) {
-        detected = null;
-      }
-    } catch {
-      /* ignore malformed */
-    }
-  }
+  // 缓存统一走 getCachedDetection()：按 detectorVersion 作废旧结论，并挡掉虚拟显示器的脏结果
+  const detected = getCachedDetection();
   return {
     deviceId,
+    deviceName,
     deviceIds,
     enabled,
     detected,
@@ -722,6 +717,24 @@ export const setGpuSettings = os
     setSetting("gpu.enabled", String(input.enabled));
     if (input.deviceId !== undefined) {
       setSetting("gpu.deviceId", input.deviceId);
+      /*
+       * 2026-11-29（会话#15）：**序号必须连着名字一起存**。
+       * DirectML 的 deviceId 是 DXGI 枚举序号，换驱动/接显示器就可能变；
+       * 只存序号的话下次启动无法判断"这个号还是不是当初那张卡"。
+       */
+      const { getCachedDetection } = await import("@/services/gpu-detector");
+      const parsed = Number.parseInt(input.deviceId, 10);
+      const adapterName =
+        Number.isInteger(parsed) && parsed >= 0
+          ? (getCachedDetection()?.adapters?.find(
+              (item) => item.deviceId === parsed
+            )?.name ?? null)
+          : null;
+      if (adapterName) {
+        setSetting("gpu.deviceName", adapterName);
+      } else {
+        deleteSetting("gpu.deviceName");
+      }
     }
     if (input.searchImageSource !== undefined) {
       const { setSearchImageSource } = await import(
@@ -781,11 +794,17 @@ export const getGpuSpeeds = os.handler(async () => {
 });
 
 export const checkGpuCapability = os.handler(async () => {
-  const { probeGpuCapability, cacheDetectionResult, findModelsDir } =
-    await import("@/services/gpu-detector");
+  const {
+    probeGpuCapability,
+    cacheDetectionResult,
+    findModelsDir,
+    reconcileDeviceSelection,
+  } = await import("@/services/gpu-detector");
   const modelsDir = findModelsDir();
   const result = await probeGpuCapability(modelsDir);
   cacheDetectionResult(result);
+  // 重新探测后序号可能变：对不上名字就把手选设置作废回 auto
+  reconcileDeviceSelection();
   return result;
 });
 
